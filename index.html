@@ -1,0 +1,228 @@
+<script type="module">
+  import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+  // Handy-Ansicht sicherstellen (falls als komplette index.html genutzt)
+  if (!document.querySelector('meta[name="viewport"]')) {
+    const meta = document.createElement("meta");
+    meta.name = "viewport";
+    meta.content = "width=device-width, initial-scale=1";
+    document.head.appendChild(meta);
+  }
+
+  // Optional: spaeter hier deine Python-Backend-URL (FastAPI) eintragen
+  const API_URL = "";
+
+  // Oberfläche erstellen (nutzt #lipread-app, falls vorhanden, sonst body)
+  const root = document.getElementById("lipread-app") || document.createElement("div");
+  if (!root.parentNode) document.body.appendChild(root);
+
+  root.style.cssText =
+    "max-width:460px;margin:16px auto;padding:14px;background:#111318;color:#f3f4f6;" +
+    "border-radius:14px;font-family:system-ui,-apple-system,sans-serif;text-align:center;";
+
+  root.innerHTML = `
+    <div style="position:relative;width:100%;border-radius:10px;overflow:hidden;background:#000;">
+      <video id="lr-video" autoplay playsinline muted style="width:100%;display:block;transform:scaleX(-1);"></video>
+      <canvas id="lr-overlay" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;transform:scaleX(-1);"></canvas>
+    </div>
+    <div style="display:flex;align-items:center;justify-content:center;gap:12px;margin:12px 0;">
+      <canvas id="lr-crop" width="112" height="112" style="width:88px;height:88px;border-radius:8px;border:1px solid #374151;background:#000;"></canvas>
+      <div style="text-align:left;font-size:13px;line-height:1.45;">
+        <div id="lr-status" style="color:#9ca3af;">Bereit – tippe auf Kamera starten</div>
+        <div id="lr-transcript" style="margin-top:6px;color:#34d399;font-weight:600;"></div>
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+      <button id="lr-start" style="padding:10px 14px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer;">Kamera starten</button>
+      <button id="lr-flip" style="padding:10px 12px;border:1px solid #374151;border-radius:8px;background:#1f2937;color:#fff;cursor:pointer;">Kamera wechseln</button>
+      <button id="lr-rec" disabled style="padding:10px 14px;border:0;border-radius:8px;background:#dc2626;color:#fff;font-weight:600;opacity:0.5;cursor:pointer;">3 s aufnehmen</button>
+    </div>
+    <div id="lr-result" style="margin-top:12px;"></div>
+  `;
+
+  const video = root.querySelector("#lr-video");
+  const overlay = root.querySelector("#lr-overlay");
+  const oCtx = overlay.getContext("2d");
+  const cropCanvas = root.querySelector("#lr-crop");
+  const cCtx = cropCanvas.getContext("2d");
+  const statusEl = root.querySelector("#lr-status");
+  const transcriptEl = root.querySelector("#lr-transcript");
+  const resultEl = root.querySelector("#lr-result");
+  const startBtn = root.querySelector("#lr-start");
+  const flipBtn = root.querySelector("#lr-flip");
+  const recBtn = root.querySelector("#lr-rec");
+
+  const LIP_IDS = [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146];
+
+  let landmarker = null;
+  let stream = null;
+  let facingMode = "user";
+  let running = false;
+  let lastTime = -1;
+  let smoothBox = null;
+  let rafId = null;
+  let lastUrl = null;
+
+  async function initModel() {
+    if (landmarker) return;
+    statusEl.textContent = "Lade KI-Modell...";
+    const vision = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+    );
+    const modelUrl =
+      "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+    try {
+      landmarker = await FaceLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: modelUrl, delegate: "GPU" },
+        runningMode: "VIDEO",
+        numFaces: 1
+      });
+    } catch {
+      landmarker = await FaceLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: modelUrl, delegate: "CPU" },
+        runningMode: "VIDEO",
+        numFaces: 1
+      });
+    }
+  }
+
+  async function startCamera() {
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    if (rafId) cancelAnimationFrame(rafId);
+    running = false;
+    smoothBox = null;
+    lastTime = -1;
+
+    try {
+      await initModel();
+      statusEl.textContent = "Starte Kamera...";
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode, width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+      running = true;
+      recBtn.disabled = false;
+      recBtn.style.opacity = "1";
+      statusEl.textContent = "Mund-Erkennung aktiv";
+      loop();
+    } catch (err) {
+      statusEl.textContent = "Fehler: " + (err.message || err);
+    }
+  }
+
+  function loop() {
+    if (!running) return;
+    if (video.readyState >= 2 && video.currentTime !== lastTime) {
+      lastTime = video.currentTime;
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      if (overlay.width !== vw || overlay.height !== vh) {
+        overlay.width = vw;
+        overlay.height = vh;
+      }
+
+      const res = landmarker.detectForVideo(video, performance.now());
+      oCtx.clearRect(0, 0, vw, vh);
+
+      if (res.faceLandmarks && res.faceLandmarks.length > 0) {
+        const pts = res.faceLandmarks[0];
+        let minX = 1, minY = 1, maxX = 0, maxY = 0;
+        for (const id of LIP_IDS) {
+          const p = pts[id];
+          if (p.x < minX) minX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y > maxY) maxY = p.y;
+        }
+        const cx = ((minX + maxX) / 2) * vw;
+        const cy = ((minY + maxY) / 2) * vh;
+        const size = Math.max((maxX - minX) * vw, (maxY - minY) * vh) * 1.45;
+        const target = { x: cx - size / 2, y: cy - size / 2, s: size };
+
+        if (!smoothBox) {
+          smoothBox = { ...target };
+        } else {
+          smoothBox.x += (target.x - smoothBox.x) * 0.35;
+          smoothBox.y += (target.y - smoothBox.y) * 0.35;
+          smoothBox.s += (target.s - smoothBox.s) * 0.35;
+        }
+
+        oCtx.strokeStyle = "#34d399";
+        oCtx.lineWidth = Math.max(2, vw * 0.005);
+        oCtx.strokeRect(smoothBox.x, smoothBox.y, smoothBox.s, smoothBox.s);
+
+        const sx = Math.max(0, Math.min(vw - 1, smoothBox.x));
+        const sy = Math.max(0, Math.min(vh - 1, smoothBox.y));
+        const sw = Math.max(1, Math.min(vw - sx, smoothBox.s));
+        const sh = Math.max(1, Math.min(vh - sy, smoothBox.s));
+        cCtx.drawImage(video, sx, sy, sw, sh, 0, 0, 112, 112);
+      }
+    }
+    rafId = requestAnimationFrame(loop);
+  }
+
+  function getMimeType() {
+    const types = [
+      "video/webm;codecs=vp9",
+      "video/webm;codecs=vp8",
+      "video/webm",
+      "video/mp4"
+    ];
+    return types.find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || "";
+  }
+
+  function recordClip() {
+    if (!running || !cropCanvas.captureStream) {
+      statusEl.textContent = "Aufnahme in diesem Browser nicht unterstützt.";
+      return;
+    }
+    recBtn.disabled = true;
+    recBtn.style.opacity = "0.5";
+    statusEl.textContent = "Nimmt 3 s auf...";
+    transcriptEl.textContent = "";
+
+    const mimeType = getMimeType();
+    const recStream = cropCanvas.captureStream(25);
+    const recorder = mimeType
+      ? new MediaRecorder(recStream, { mimeType })
+      : new MediaRecorder(recStream);
+    const chunks = [];
+
+    recorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) chunks.push(e.data);
+    };
+
+    recorder.onstop = async () => {
+      recStream.getTracks().forEach((t) => t.stop());
+      const type = recorder.mimeType || mimeType || "video/webm";
+      const blob = new Blob(chunks, { type });
+      if (lastUrl) URL.revokeObjectURL(lastUrl);
+      lastUrl = URL.createObjectURL(blob);
+      const ext = type.includes("mp4") ? "mp4" : "webm";
+
+      resultEl.innerHTML = "";
+      const preview = document.createElement("video");
+      preview.src = lastUrl;
+      preview.controls = true;
+      preview.playsInline = true;
+      preview.style.cssText = "width:112px;height:112px;border-radius:8px;vertical-align:middle;margin-right:10px;";
+
+      const dl = document.createElement("a");
+      dl.href = lastUrl;
+      dl.download = "mund-clip." + ext;
+      dl.textContent = "Clip speichern";
+      dl.style.cssText = "color:#60a5fa;font-size:13px;text-decoration:underline;";
+
+      resultEl.appendChild(preview);
+      resultEl.appendChild(dl);
+
+      recBtn.disabled = false;
+      recBtn.style.opacity = "1";
+      statusEl.textContent = "Clip bereit (" + Math.round(blob.size / 1024) + " KB)";
+
+      if (API_URL) {
+        statusEl.textContent = "Sende an KI-Backend...";
+        try {
+          const fd = new FormData();
